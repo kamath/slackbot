@@ -778,7 +778,10 @@ async function createSlackChannel(channelName: string, botToken: string) {
   const data = slackCreateChannelResponseSchema.parse(await response.json())
 
   if (!data.ok || !data.channel) {
-    throw new SlackApiError('conversations.create', data.error || 'missing_channel')
+    throw new SlackApiError(
+      'conversations.create',
+      data.error || 'missing_channel',
+    )
   }
 
   return data.channel
@@ -845,7 +848,10 @@ async function findSlackChannel(channelName: string, botToken: string) {
     const data = slackListChannelsResponseSchema.parse(await response.json())
 
     if (!data.ok || !data.channels) {
-      throw new SlackApiError('conversations.list', data.error || 'missing_channels')
+      throw new SlackApiError(
+        'conversations.list',
+        data.error || 'missing_channels',
+      )
     }
 
     const channel = data.channels.find(

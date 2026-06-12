@@ -14,7 +14,7 @@
     "fmt": "biome format --write .",
     "lint": "biome lint .",
     "preview": "turbo preview",
-    "deploy": "turbo deploy",
+    "deploy": "turbo run deploy",
     "cf-typegen": "turbo cf-typegen"
   },
   "devDependencies": {

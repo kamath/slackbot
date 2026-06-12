@@ -151,6 +151,17 @@ const invalidJsonResponse = { ok: false, error: 'invalid_json' } as const
 const invalidPayloadResponse = { ok: false, error: 'invalid_payload' } as const
 const okResponse = { ok: true } as const
 
+class SlackApiError extends Error {
+  readonly method: string
+  readonly slackError: string
+
+  constructor(method: string, slackError: string) {
+    super(`Slack API ${method} failed: ${slackError}`)
+    this.method = method
+    this.slackError = slackError
+  }
+}
+
 const createChannelRequestSchema = z
   .object({
     name: z.string().min(1).max(80).optional().openapi({
@@ -509,7 +520,25 @@ export const slackRoutes = new OpenAPIHono<{
     c.executionCtx.waitUntil(
       handleSlackEvent(payload.event, c.env, payload.team_id).catch(
         (error: unknown) => {
-          console.error('Slack event handling failed:', getErrorMessage(error))
+          const context = {
+            eventType: payload.event.type,
+            teamId: payload.team_id || 'missing',
+            channel: payload.event.channel || 'missing',
+          }
+
+          if (error instanceof SlackApiError) {
+            console.error('Slack event handling failed:', {
+              ...context,
+              method: error.method,
+              slackError: error.slackError,
+            })
+            return
+          }
+
+          console.error('Slack event handling failed:', {
+            ...context,
+            error: getErrorMessage(error),
+          })
         },
       ),
     )
@@ -637,18 +666,24 @@ async function getBotToken(env: SlackBindings, teamId?: string) {
   const installation = await getSlackInstallation(env, teamId)
 
   if (installation) {
+    console.log('Using Slack OAuth installation token', {
+      requestedTeamId: teamId || 'default',
+      installationTeamId: installation.teamId,
+      installationAppId: installation.appId || 'missing',
+    })
     return installation.botToken
   }
 
-  if (env.SLACK_BOT_TOKEN) {
-    return env.SLACK_BOT_TOKEN
+  if (env.SLACK_INSTALLATIONS) {
+    throw new Error('missing_slack_installation')
   }
 
-  throw new Error('missing_bot_token')
+  throw new Error('missing_installation_store')
 }
 
 async function getSlackInstallation(env: SlackBindings, teamId?: string) {
   if (!env.SLACK_INSTALLATIONS) {
+    console.error('Slack installation lookup skipped: missing KV binding')
     return undefined
   }
 
@@ -660,7 +695,30 @@ async function getSlackInstallation(env: SlackBindings, teamId?: string) {
     'json',
   )
 
-  return installation || undefined
+  if (installation || !teamId) {
+    console.log('Slack installation lookup result', {
+      requestedTeamId: teamId || 'default',
+      key,
+      found: Boolean(installation),
+    })
+    return installation || undefined
+  }
+
+  const defaultInstallation =
+    await env.SLACK_INSTALLATIONS.get<SlackInstallation>(
+      'slack:installation:default',
+      'json',
+    )
+
+  console.log('Slack installation lookup result', {
+    requestedTeamId: teamId,
+    key,
+    found: false,
+    defaultKey: 'slack:installation:default',
+    defaultFound: Boolean(defaultInstallation),
+  })
+
+  return defaultInstallation || undefined
 }
 
 async function saveSlackInstallation(
@@ -699,7 +757,7 @@ async function getSlackUser(userId: string, botToken: string) {
   const data = slackUserInfoResponseSchema.parse(await response.json())
 
   if (!data.ok || !data.user) {
-    throw new Error(data.error || 'Failed to read Slack user')
+    throw new SlackApiError('users.info', data.error || 'missing_user')
   }
 
   return data.user
@@ -720,7 +778,7 @@ async function createSlackChannel(channelName: string, botToken: string) {
   const data = slackCreateChannelResponseSchema.parse(await response.json())
 
   if (!data.ok || !data.channel) {
-    throw new Error(data.error || 'Failed to create Slack channel')
+    throw new SlackApiError('conversations.create', data.error || 'missing_channel')
   }
 
   return data.channel
@@ -745,7 +803,10 @@ async function findOrCreateSlackChannel(
     const channel = await createSlackChannel(channelName, botToken)
     return { channel, created: true }
   } catch (error) {
-    if (getErrorMessage(error) !== 'name_taken') {
+    if (
+      !(error instanceof SlackApiError) ||
+      error.slackError !== 'name_taken'
+    ) {
       throw error
     }
 
@@ -784,7 +845,7 @@ async function findSlackChannel(channelName: string, botToken: string) {
     const data = slackListChannelsResponseSchema.parse(await response.json())
 
     if (!data.ok || !data.channels) {
-      throw new Error(data.error || 'Failed to list Slack channels')
+      throw new SlackApiError('conversations.list', data.error || 'missing_channels')
     }
 
     const channel = data.channels.find(
@@ -820,7 +881,7 @@ async function postSlackMessage(
   const data = slackApiResponseSchema.parse(await response.json())
 
   if (!data.ok) {
-    throw new Error(data.error || 'Failed to post Slack message')
+    throw new SlackApiError('chat.postMessage', data.error || 'unknown_error')
   }
 }
 

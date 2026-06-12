@@ -5,7 +5,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "main": "./src/server.ts",
   "vars": {
-    "PUBLIC_API_URL": "https://written-recognised-concept-means.trycloudflare.com/api"
+    "PUBLIC_API_URL": "https://template-api.github-6b7.workers.dev/api"
   },
   "kv_namespaces": [
     {

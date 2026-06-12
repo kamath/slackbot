@@ -1,8 +1,15 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi'
 
 type SlackBindings = {
-  SLACK_BOT_TOKEN: string
+  PUBLIC_API_URL?: string
+  SLACK_BOT_TOKEN?: string
+  SLACK_CLIENT_ID?: string
+  SLACK_CLIENT_SECRET?: string
+  SLACK_INSTALLATIONS?: KVNamespace
   SLACK_SIGNING_SECRET: string
+  SLACK_OAUTH_STATE_SECRET?: string
+  SLACK_REDIRECT_URI?: string
+  SLACK_SCOPES?: string
 }
 
 const slackAppMentionEventSchema = z.object({
@@ -22,6 +29,7 @@ const slackEventEnvelopeSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('event_callback'),
+    team_id: z.string().optional(),
     event: slackAppMentionEventSchema,
   }),
 ])
@@ -47,6 +55,42 @@ const slackUserInfoResponseSchema = z.object({
 const slackApiResponseSchema = z.object({
   ok: z.boolean(),
   error: z.string().optional(),
+})
+
+const slackOAuthAccessResponseSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  access_token: z.string().optional(),
+  token_type: z.string().optional(),
+  scope: z.string().optional(),
+  bot_user_id: z.string().optional(),
+  app_id: z.string().optional(),
+  team: z
+    .object({
+      id: z.string(),
+      name: z.string().optional(),
+    })
+    .optional(),
+  enterprise: z
+    .object({
+      id: z.string(),
+      name: z.string().optional(),
+    })
+    .nullable()
+    .optional(),
+  authed_user: z
+    .object({
+      id: z.string(),
+      scope: z.string().optional(),
+      access_token: z.string().optional(),
+      token_type: z.string().optional(),
+    })
+    .optional(),
+})
+
+const oauthStatePayloadSchema = z.object({
+  exp: z.number(),
+  nonce: z.string(),
 })
 
 const slackCreateChannelResponseSchema = z.object({
@@ -90,6 +134,15 @@ type ListedSlackChannel = NonNullable<
 >[number]
 
 const slackApiBaseUrl = 'https://slack.com/api'
+const slackOAuthAuthorizeUrl = 'https://slack.com/oauth/v2/authorize'
+const defaultSlackScopes = [
+  'app_mentions:read',
+  'channels:manage',
+  'channels:read',
+  'chat:write',
+  'users:read',
+  'users:read.email',
+]
 const invalidSignatureResponse = {
   ok: false,
   error: 'invalid_signature',
@@ -104,6 +157,11 @@ const createChannelRequestSchema = z
       example: 'sales',
       description:
         'Optional suffix. "sales" creates #hookfish-sales. Omit to create #hookfish.',
+    }),
+    teamId: z.string().min(1).optional().openapi({
+      example: 'T0123456789',
+      description:
+        'Slack workspace/team ID to use for OAuth installs. Omit to use the default installed workspace or SLACK_BOT_TOKEN.',
     }),
   })
   .openapi('CreateHookfishChannelRequest')
@@ -245,9 +303,172 @@ const createChannelRoute = createRoute({
   },
 })
 
+const oauthInstallRoute = createRoute({
+  method: 'get',
+  path: '/install',
+  summary: 'Start Slack OAuth installation',
+  description:
+    'Redirects the user to Slack OAuth v2 to install Hookfish into a workspace.',
+  request: {
+    query: z.object({
+      team: z.string().optional().openapi({
+        example: 'T0123456789',
+        description: 'Optional Slack workspace ID to preselect.',
+      }),
+    }),
+  },
+  responses: {
+    302: {
+      description: 'Redirect to Slack OAuth',
+    },
+    500: {
+      description: 'OAuth is not configured',
+      content: {
+        'application/json': {
+          schema: createChannelErrorResponseSchema,
+        },
+      },
+    },
+  },
+})
+
+const oauthCallbackRoute = createRoute({
+  method: 'get',
+  path: '/oauth/callback',
+  summary: 'Complete Slack OAuth installation',
+  description:
+    'Exchanges Slack OAuth v2 authorization codes for bot tokens and stores the installation.',
+  request: {
+    query: z.object({
+      code: z.string().optional(),
+      state: z.string().optional(),
+      error: z.string().optional(),
+    }),
+  },
+  responses: {
+    200: {
+      description: 'Slack installation result',
+      content: {
+        'text/html': {
+          schema: z.string(),
+        },
+      },
+    },
+    400: {
+      description: 'Slack installation failed',
+      content: {
+        'text/html': {
+          schema: z.string(),
+        },
+      },
+    },
+    500: {
+      description: 'OAuth is not configured or storage failed',
+      content: {
+        'text/html': {
+          schema: z.string(),
+        },
+      },
+    },
+  },
+})
+
 export const slackRoutes = new OpenAPIHono<{
   Bindings: SlackBindings
 }>()
+  .openapi(oauthInstallRoute, async (c) => {
+    const oauthConfig = getSlackOAuthConfig(c.env, c.req.raw)
+
+    if (!oauthConfig) {
+      return c.json({ ok: false, error: 'missing_oauth_config' }, 500)
+    }
+
+    const state = await createOAuthState(c.env)
+    const scopes = c.env.SLACK_SCOPES?.trim() || defaultSlackScopes.join(',')
+    const params = new URLSearchParams({
+      client_id: oauthConfig.clientId,
+      redirect_uri: oauthConfig.redirectUri,
+      scope: scopes,
+      state,
+    })
+    const team = c.req.valid('query').team
+
+    if (team) {
+      params.set('team', team)
+    }
+
+    return c.redirect(`${slackOAuthAuthorizeUrl}?${params.toString()}`, 302)
+  })
+  .openapi(oauthCallbackRoute, async (c) => {
+    const query = c.req.valid('query')
+
+    if (query.error) {
+      return c.html(
+        renderInstallResult('Slack installation failed', query.error),
+        400,
+      )
+    }
+
+    if (!query.code || !query.state) {
+      return c.html(
+        renderInstallResult(
+          'Slack installation failed',
+          'missing_code_or_state',
+        ),
+        400,
+      )
+    }
+
+    const oauthConfig = getSlackOAuthConfig(c.env, c.req.raw)
+
+    if (!oauthConfig) {
+      return c.html(
+        renderInstallResult(
+          'Slack installation failed',
+          'missing_oauth_config',
+        ),
+        500,
+      )
+    }
+
+    const isValidState = await verifyOAuthState(query.state, c.env)
+
+    if (!isValidState) {
+      return c.html(
+        renderInstallResult('Slack installation failed', 'invalid_state'),
+        400,
+      )
+    }
+
+    let installation: SlackInstallation
+
+    try {
+      installation = await exchangeOAuthCode({
+        code: query.code,
+        clientId: oauthConfig.clientId,
+        clientSecret: oauthConfig.clientSecret,
+        redirectUri: oauthConfig.redirectUri,
+      })
+      await saveSlackInstallation(c.env, installation)
+    } catch (error) {
+      return c.html(
+        renderInstallResult(
+          'Slack installation failed',
+          getErrorMessage(error),
+        ),
+        500,
+      )
+    }
+
+    const workspaceName = installation.teamName || installation.teamId
+    return c.html(
+      renderInstallResult(
+        'Hookfish is installed',
+        `Installed in ${workspaceName}. You can close this window.`,
+      ),
+      200,
+    )
+  })
   .openapi(slackEventsRoute, async (c) => {
     const body = await c.req.text()
     const isVerified = await verifySlackRequest({
@@ -286,18 +507,16 @@ export const slackRoutes = new OpenAPIHono<{
     }
 
     c.executionCtx.waitUntil(
-      handleSlackEvent(payload.event, c.env).catch((error: unknown) => {
-        console.error('Slack event handling failed:', getErrorMessage(error))
-      }),
+      handleSlackEvent(payload.event, c.env, payload.team_id).catch(
+        (error: unknown) => {
+          console.error('Slack event handling failed:', getErrorMessage(error))
+        },
+      ),
     )
 
     return c.json(okResponse, 200)
   })
   .openapi(createChannelRoute, async (c) => {
-    if (!c.env.SLACK_BOT_TOKEN) {
-      return c.json({ ok: false, error: 'missing_bot_token' }, 502)
-    }
-
     const request = c.req.valid('json')
     const channelName = buildHookfishChannelName(request.name)
 
@@ -308,10 +527,8 @@ export const slackRoutes = new OpenAPIHono<{
     let result: FindOrCreateChannelResult
 
     try {
-      result = await findOrCreateSlackChannel(
-        channelName,
-        c.env.SLACK_BOT_TOKEN,
-      )
+      const botToken = await getBotToken(c.env, request.teamId)
+      result = await findOrCreateSlackChannel(channelName, botToken)
     } catch (error) {
       return c.json({ ok: false, error: getErrorMessage(error) }, 502)
     }
@@ -334,6 +551,7 @@ export const slackRoutes = new OpenAPIHono<{
 async function handleSlackEvent(
   event: SlackAppMentionEvent,
   env: SlackBindings,
+  teamId?: string,
 ) {
   if (
     event.type !== 'app_mention' ||
@@ -345,11 +563,8 @@ async function handleSlackEvent(
     return
   }
 
-  if (!env.SLACK_BOT_TOKEN) {
-    throw new Error('Missing SLACK_BOT_TOKEN')
-  }
-
-  const user = await getSlackUser(event.user, env.SLACK_BOT_TOKEN)
+  const botToken = await getBotToken(env, teamId)
+  const user = await getSlackUser(event.user, botToken)
   const name =
     user.profile?.real_name ||
     user.real_name ||
@@ -359,11 +574,117 @@ async function handleSlackEvent(
   const email = user.profile?.email || 'email unavailable'
   const message = event.text.trim()
 
-  await postSlackMessage(env.SLACK_BOT_TOKEN, {
+  await postSlackMessage(botToken, {
     channel: event.channel,
     threadTs: event.thread_ts || event.ts,
     text: `<@${event.user}> sent this:\nName: ${name}\nEmail: ${email}\nMessage: ${message}`,
   })
+}
+
+type SlackInstallation = {
+  appId?: string
+  botToken: string
+  botUserId?: string
+  enterpriseId?: string
+  enterpriseName?: string
+  scope?: string
+  teamId: string
+  teamName?: string
+  tokenType?: string
+  installedAt: string
+}
+
+async function exchangeOAuthCode(options: {
+  code: string
+  clientId: string
+  clientSecret: string
+  redirectUri: string
+}): Promise<SlackInstallation> {
+  const body = new URLSearchParams({
+    code: options.code,
+    client_id: options.clientId,
+    client_secret: options.clientSecret,
+    redirect_uri: options.redirectUri,
+  })
+  const response = await fetch(`${slackApiBaseUrl}/oauth.v2.access`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body,
+  })
+  const data = slackOAuthAccessResponseSchema.parse(await response.json())
+
+  if (!data.ok || !data.access_token || !data.team?.id) {
+    throw new Error(data.error || 'Failed to complete Slack OAuth')
+  }
+
+  return {
+    appId: data.app_id,
+    botToken: data.access_token,
+    botUserId: data.bot_user_id,
+    enterpriseId: data.enterprise?.id,
+    enterpriseName: data.enterprise?.name,
+    scope: data.scope,
+    teamId: data.team.id,
+    teamName: data.team.name,
+    tokenType: data.token_type,
+    installedAt: new Date().toISOString(),
+  }
+}
+
+async function getBotToken(env: SlackBindings, teamId?: string) {
+  const installation = await getSlackInstallation(env, teamId)
+
+  if (installation) {
+    return installation.botToken
+  }
+
+  if (env.SLACK_BOT_TOKEN) {
+    return env.SLACK_BOT_TOKEN
+  }
+
+  throw new Error('missing_bot_token')
+}
+
+async function getSlackInstallation(env: SlackBindings, teamId?: string) {
+  if (!env.SLACK_INSTALLATIONS) {
+    return undefined
+  }
+
+  const key = teamId
+    ? slackInstallationKey(teamId)
+    : 'slack:installation:default'
+  const installation = await env.SLACK_INSTALLATIONS.get<SlackInstallation>(
+    key,
+    'json',
+  )
+
+  return installation || undefined
+}
+
+async function saveSlackInstallation(
+  env: SlackBindings,
+  installation: SlackInstallation,
+) {
+  if (!env.SLACK_INSTALLATIONS) {
+    throw new Error('missing_installation_store')
+  }
+
+  await Promise.all([
+    env.SLACK_INSTALLATIONS.put(
+      slackInstallationKey(installation.teamId),
+      JSON.stringify(installation),
+    ),
+    env.SLACK_INSTALLATIONS.put(
+      'slack:installation:default',
+      JSON.stringify(installation),
+    ),
+  ])
+}
+
+function slackInstallationKey(teamId: string) {
+  return `slack:installation:${teamId}`
 }
 
 async function getSlackUser(userId: string, botToken: string) {
@@ -559,6 +880,159 @@ function timingSafeEqual(left: string, right: string) {
   }
 
   return diff === 0
+}
+
+function getSlackOAuthConfig(env: SlackBindings, request: Request) {
+  if (!env.SLACK_CLIENT_ID || !env.SLACK_CLIENT_SECRET) {
+    return undefined
+  }
+
+  return {
+    clientId: env.SLACK_CLIENT_ID,
+    clientSecret: env.SLACK_CLIENT_SECRET,
+    redirectUri: getSlackRedirectUri(env, request),
+  }
+}
+
+function getSlackRedirectUri(env: SlackBindings, request: Request) {
+  if (env.SLACK_REDIRECT_URI) {
+    return env.SLACK_REDIRECT_URI
+  }
+
+  if (env.PUBLIC_API_URL) {
+    return `${env.PUBLIC_API_URL.replace(/\/+$/g, '')}/slack/oauth/callback`
+  }
+
+  return new URL('/api/slack/oauth/callback', request.url).toString()
+}
+
+async function createOAuthState(env: SlackBindings) {
+  const payload = {
+    exp: Math.floor(Date.now() / 1000) + 60 * 10,
+    nonce: crypto.randomUUID(),
+  }
+  const encodedPayload = base64UrlEncode(JSON.stringify(payload))
+  const signature = await signOAuthState(encodedPayload, env)
+
+  return `${encodedPayload}.${signature}`
+}
+
+async function verifyOAuthState(state: string, env: SlackBindings) {
+  const [encodedPayload, signature] = state.split('.')
+
+  if (!encodedPayload || !signature) {
+    return false
+  }
+
+  const expectedSignature = await signOAuthState(encodedPayload, env)
+
+  if (!timingSafeEqual(expectedSignature, signature)) {
+    return false
+  }
+
+  try {
+    const payload = oauthStatePayloadSchema.parse(
+      JSON.parse(base64UrlDecode(encodedPayload)),
+    )
+
+    return payload.exp >= Date.now() / 1000
+  } catch {
+    return false
+  }
+}
+
+async function signOAuthState(payload: string, env: SlackBindings) {
+  const secret = env.SLACK_OAUTH_STATE_SECRET || env.SLACK_SIGNING_SECRET
+  const encoder = new TextEncoder()
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const digest = await crypto.subtle.sign('HMAC', key, encoder.encode(payload))
+
+  return base64UrlEncode(digest)
+}
+
+function base64UrlEncode(value: string | ArrayBuffer) {
+  const bytes =
+    typeof value === 'string'
+      ? new TextEncoder().encode(value)
+      : new Uint8Array(value)
+  let binary = ''
+
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte)
+  }
+
+  return btoa(binary)
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replaceAll(/=+$/g, '')
+}
+
+function base64UrlDecode(value: string) {
+  const normalized = value.replaceAll('-', '+').replaceAll('_', '/')
+  const padded = normalized.padEnd(
+    normalized.length + ((4 - (normalized.length % 4)) % 4),
+    '=',
+  )
+  const binary = atob(padded)
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0))
+
+  return new TextDecoder().decode(bytes)
+}
+
+function renderInstallResult(title: string, message: string) {
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>${escapeHtml(title)}</title>
+    <style>
+      body {
+        align-items: center;
+        background: #f8f8f8;
+        color: #1d1c1d;
+        display: flex;
+        font-family: Arial, sans-serif;
+        justify-content: center;
+        margin: 0;
+        min-height: 100vh;
+      }
+      main {
+        max-width: 36rem;
+        padding: 2rem;
+      }
+      h1 {
+        font-size: 1.75rem;
+        margin: 0 0 0.75rem;
+      }
+      p {
+        line-height: 1.5;
+        margin: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>${escapeHtml(title)}</h1>
+      <p>${escapeHtml(message)}</p>
+    </main>
+  </body>
+</html>`
+}
+
+function escapeHtml(value: string) {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
 }
 
 function buildHookfishChannelName(name?: string) {

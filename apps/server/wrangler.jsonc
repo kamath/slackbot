@@ -7,6 +7,12 @@
   "vars": {
     "PUBLIC_API_URL": "https://written-recognised-concept-means.trycloudflare.com/api"
   },
+  "kv_namespaces": [
+    {
+      "binding": "SLACK_INSTALLATIONS",
+      "id": "29635634d5594e859eed89a12071598d"
+    }
+  ],
   "observability": {
     "enabled": true
   }

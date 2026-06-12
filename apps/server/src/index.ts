@@ -7,8 +7,14 @@ import { statsRoutes } from './routes/stats'
 
 type Bindings = {
   PUBLIC_API_URL?: string
-  SLACK_BOT_TOKEN: string
+  SLACK_BOT_TOKEN?: string
+  SLACK_CLIENT_ID?: string
+  SLACK_CLIENT_SECRET?: string
+  SLACK_INSTALLATIONS?: KVNamespace
   SLACK_SIGNING_SECRET: string
+  SLACK_OAUTH_STATE_SECRET?: string
+  SLACK_REDIRECT_URI?: string
+  SLACK_SCOPES?: string
 }
 
 const api = new OpenAPIHono<{ Bindings: Bindings }>()

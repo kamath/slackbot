@@ -9,7 +9,7 @@
     "build": "vite build && tsc -b",
     "typecheck": "tsc -b",
     "preview": "vite preview",
-    "deploy": "node ../../scripts/deploy-worker.mjs --config ./dist/server/wrangler.json --secrets-file .env",
+    "deploy": "node ../../scripts/deploy-worker.mjs --config ./dist/server/wrangler.json --secrets-file .env.production",
     "cf-typegen": "wrangler types --config ./wrangler.jsonc"
   },
   "dependencies": {
@@ -20,6 +20,7 @@
     "@tanstack/react-router-devtools": "^1.167.0",
     "@tanstack/react-start": "^1.168.25",
     "@template/server": "workspace:*",
+    "@workos/authkit-tanstack-react-start": "^0.8.6",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",

@@ -8,6 +8,7 @@ const args = process.argv.slice(2)
 
 let config = './wrangler.jsonc'
 let secretsFile = '.env'
+let dryRun = false
 
 for (let i = 0; i < args.length; i += 1) {
   const arg = args[i]
@@ -19,6 +20,11 @@ for (let i = 0; i < args.length; i += 1) {
 
   if (arg === '--secrets-file') {
     secretsFile = args[++i]
+    continue
+  }
+
+  if (arg === '--dry-run') {
+    dryRun = true
     continue
   }
 
@@ -100,12 +106,16 @@ const parseEnv = (contents) => {
   return secrets
 }
 
-await runWrangler(['deploy', '--config', config])
-
 const envPath = resolve(process.cwd(), secretsFile)
 
 if (!existsSync(envPath)) {
   console.log(`No ${secretsFile} found; skipping secret upload.`)
+  await runWrangler([
+    'deploy',
+    '--config',
+    config,
+    ...(dryRun ? ['--dry-run'] : []),
+  ])
   process.exit(0)
 }
 
@@ -113,10 +123,70 @@ const secrets = parseEnv(readFileSync(envPath, 'utf8'))
 
 if (secrets.length === 0) {
   console.log(`${secretsFile} has no secrets; skipping secret upload.`)
+  await runWrangler([
+    'deploy',
+    '--config',
+    config,
+    ...(dryRun ? ['--dry-run'] : []),
+  ])
   process.exit(0)
 }
 
-for (const [key, value] of secrets) {
-  console.log(`Uploading secret ${key}`)
-  await runWrangler(['secret', 'put', key, '--config', config], value)
+const validateWorkosEnv = (entries) => {
+  const env = Object.fromEntries(entries)
+  const requiredKeys = [
+    'WORKOS_API_KEY',
+    'WORKOS_CLIENT_ID',
+    'WORKOS_COOKIE_PASSWORD',
+    'WORKOS_APP_URL',
+    'WORKOS_REDIRECT_URI',
+    'VITE_WORKOS_APP_URL',
+  ]
+  const hasWorkosEnv = requiredKeys.some((key) => key in env)
+
+  if (!hasWorkosEnv) {
+    return
+  }
+
+  for (const key of requiredKeys) {
+    if (!env[key]) {
+      throw new Error(`${secretsFile} is missing required ${key}`)
+    }
+  }
+
+  const appUrl = env.WORKOS_APP_URL.replace(/\/$/, '')
+  const publicAppUrl = env.VITE_WORKOS_APP_URL.replace(/\/$/, '')
+  const redirectUri = env.WORKOS_REDIRECT_URI.replace(/\/$/, '')
+  const expectedRedirectUri = `${appUrl}/api/auth/callback`
+
+  if (publicAppUrl !== appUrl) {
+    throw new Error(
+      `${secretsFile} must set VITE_WORKOS_APP_URL to the same origin as WORKOS_APP_URL`,
+    )
+  }
+
+  if (redirectUri !== expectedRedirectUri) {
+    throw new Error(
+      `${secretsFile} must set WORKOS_REDIRECT_URI to ${expectedRedirectUri}`,
+    )
+  }
+
+  if (secretsFile.includes('production')) {
+    const url = new URL(appUrl)
+
+    if (url.protocol !== 'https:') {
+      throw new Error(`${secretsFile} WORKOS_APP_URL must use https`)
+    }
+  }
 }
+
+validateWorkosEnv(secrets)
+
+await runWrangler([
+  'deploy',
+  '--config',
+  config,
+  '--secrets-file',
+  envPath,
+  ...(dryRun ? ['--dry-run'] : []),
+])

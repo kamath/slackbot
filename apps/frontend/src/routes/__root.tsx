@@ -7,11 +7,14 @@ import {
   createRootRoute,
 } from '@tanstack/react-router'
 import { TanStackRouterDevtools } from '@tanstack/react-router-devtools'
+import { getAuth } from '@workos/authkit-tanstack-react-start'
+import { AuthKitProvider } from '@workos/authkit-tanstack-react-start/client'
 import type { ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { apiDocsUrl } from '@/lib/api-url'
+import { getAuthAppUrl } from '@/lib/auth-url'
 import '../index.css'
 
 const queryClient = new QueryClient()
@@ -27,47 +30,69 @@ export const Route = createRootRoute({
       { title: 'CF Hono Starter' },
     ],
   }),
+  loader: async () => {
+    const auth = await getAuth()
+
+    if (!auth.user) {
+      return { auth }
+    }
+
+    const { accessToken: _accessToken, ...clientAuth } = auth
+    return { auth: clientAuth }
+  },
   component: RootLayout,
 })
 
 function RootLayout() {
+  const { auth } = Route.useLoaderData()
+  const authOrigin = getAuthAppUrl()
+
   return (
     <RootDocument>
       <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <div className="min-h-svh">
-            <header className="sticky top-0 z-10 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
-              <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
-                <div className="grid gap-0.5">
-                  <strong className="text-sm font-medium">
-                    CF Hono Starter
-                  </strong>
-                  <span className="text-xs text-muted-foreground">
-                    TanStack Start + Hono API
-                  </span>
+        <AuthKitProvider initialAuth={auth}>
+          <TooltipProvider>
+            <div className="min-h-svh">
+              <header className="sticky top-0 z-10 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
+                <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
+                  <div className="grid gap-0.5">
+                    <strong className="text-sm font-medium">
+                      CF Hono Starter
+                    </strong>
+                    <span className="text-xs text-muted-foreground">
+                      TanStack Start + Hono API
+                    </span>
+                  </div>
+                  <nav
+                    aria-label="Primary navigation"
+                    className="flex items-center gap-1"
+                  >
+                    <Button variant="ghost" asChild>
+                      <Link to="/" activeProps={{ 'aria-current': 'page' }}>
+                        Dashboard
+                      </Link>
+                    </Button>
+                    <Button variant="ghost" asChild>
+                      <a href={apiDocsUrl}>API Docs</a>
+                    </Button>
+                    <Button variant="outline" asChild>
+                      {auth.user ? (
+                        <a href={`${authOrigin}/api/auth/sign-out`}>Sign out</a>
+                      ) : (
+                        <a href={`${authOrigin}/api/auth/sign-in`}>Sign in</a>
+                      )}
+                    </Button>
+                  </nav>
                 </div>
-                <nav
-                  aria-label="Primary navigation"
-                  className="flex items-center gap-1"
-                >
-                  <Button variant="ghost" asChild>
-                    <Link to="/" activeProps={{ 'aria-current': 'page' }}>
-                      Dashboard
-                    </Link>
-                  </Button>
-                  <Button variant="ghost" asChild>
-                    <a href={apiDocsUrl}>API Docs</a>
-                  </Button>
-                </nav>
+                <Separator />
+              </header>
+              <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:py-10">
+                <Outlet />
               </div>
-              <Separator />
-            </header>
-            <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:py-10">
-              <Outlet />
             </div>
-          </div>
-          <TanStackRouterDevtools />
-        </TooltipProvider>
+            <TanStackRouterDevtools />
+          </TooltipProvider>
+        </AuthKitProvider>
       </QueryClientProvider>
     </RootDocument>
   )

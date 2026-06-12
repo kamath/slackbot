@@ -11,6 +11,9 @@ export default defineConfig({
     cloudflare({ viteEnvironment: { name: 'ssr' } }),
     tanstackStart({
       srcDirectory: '.',
+      start: {
+        entry: 'src/start.ts',
+      },
       router: {
         entry: 'src/router.tsx',
         routesDirectory: './src/routes',

@@ -49,7 +49,45 @@ const slackApiResponseSchema = z.object({
   error: z.string().optional(),
 })
 
+const slackCreateChannelResponseSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  channel: z
+    .object({
+      id: z.string(),
+      name: z.string(),
+      is_member: z.boolean().optional(),
+    })
+    .optional(),
+})
+
+const slackListChannelsResponseSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  channels: z
+    .array(
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        is_member: z.boolean().optional(),
+        is_archived: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+  response_metadata: z
+    .object({
+      next_cursor: z.string().optional(),
+    })
+    .optional(),
+})
+
 type SlackAppMentionEvent = z.infer<typeof slackAppMentionEventSchema>
+type SlackChannel = NonNullable<
+  z.infer<typeof slackCreateChannelResponseSchema>['channel']
+>
+type ListedSlackChannel = NonNullable<
+  z.infer<typeof slackListChannelsResponseSchema>['channels']
+>[number]
 
 const slackApiBaseUrl = 'https://slack.com/api'
 const invalidSignatureResponse = {
@@ -59,6 +97,40 @@ const invalidSignatureResponse = {
 const invalidJsonResponse = { ok: false, error: 'invalid_json' } as const
 const invalidPayloadResponse = { ok: false, error: 'invalid_payload' } as const
 const okResponse = { ok: true } as const
+
+const createChannelRequestSchema = z
+  .object({
+    name: z.string().min(1).max(80).optional().openapi({
+      example: 'sales',
+      description:
+        'Optional suffix. "sales" creates #hookfish-sales. Omit to create #hookfish.',
+    }),
+  })
+  .openapi('CreateHookfishChannelRequest')
+
+const createChannelSuccessResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    channel: z.object({
+      id: z.string().openapi({ example: 'C0123456789' }),
+      name: z.string().openapi({ example: 'hookfish-sales' }),
+      displayName: z.string().openapi({ example: '#hookfish-sales' }),
+      botIsMember: z.boolean().openapi({ example: true }),
+      created: z.boolean().openapi({
+        example: false,
+        description:
+          'true when Slack created a new channel, false when the existing channel was reused.',
+      }),
+    }),
+  })
+  .openapi('CreateHookfishChannelSuccessResponse')
+
+const createChannelErrorResponseSchema = z
+  .object({
+    ok: z.literal(false),
+    error: z.string().openapi({ example: 'name_taken' }),
+  })
+  .openapi('CreateHookfishChannelErrorResponse')
 
 const slackEventsRoute = createRoute({
   method: 'post',
@@ -129,53 +201,135 @@ const slackEventsRoute = createRoute({
   },
 })
 
+const createChannelRoute = createRoute({
+  method: 'post',
+  path: '/channels',
+  summary: 'Create a Hookfish Slack channel',
+  description:
+    'Idempotently creates #hookfish by default, or #hookfish-{name} when a name is provided. If the channel already exists, it is returned as a successful reused channel.',
+  request: {
+    body: {
+      content: {
+        'application/json': {
+          schema: createChannelRequestSchema,
+        },
+      },
+      required: false,
+    },
+  },
+  responses: {
+    200: {
+      description: 'Channel created',
+      content: {
+        'application/json': {
+          schema: createChannelSuccessResponseSchema,
+        },
+      },
+    },
+    400: {
+      description: 'Invalid requested channel name',
+      content: {
+        'application/json': {
+          schema: createChannelErrorResponseSchema,
+        },
+      },
+    },
+    502: {
+      description: 'Slack API rejected the channel creation request',
+      content: {
+        'application/json': {
+          schema: createChannelErrorResponseSchema,
+        },
+      },
+    },
+  },
+})
+
 export const slackRoutes = new OpenAPIHono<{
   Bindings: SlackBindings
-}>().openapi(slackEventsRoute, async (c) => {
-  const body = await c.req.text()
-  const isVerified = await verifySlackRequest({
-    body,
-    signingSecret: c.env.SLACK_SIGNING_SECRET,
-    signature: c.req.header('x-slack-signature'),
-    timestamp: c.req.header('x-slack-request-timestamp'),
-  })
+}>()
+  .openapi(slackEventsRoute, async (c) => {
+    const body = await c.req.text()
+    const isVerified = await verifySlackRequest({
+      body,
+      signingSecret: c.env.SLACK_SIGNING_SECRET,
+      signature: c.req.header('x-slack-signature'),
+      timestamp: c.req.header('x-slack-request-timestamp'),
+    })
 
-  if (!isVerified) {
-    return c.json(invalidSignatureResponse, 401)
-  }
+    if (!isVerified) {
+      return c.json(invalidSignatureResponse, 401)
+    }
 
-  let rawPayload: unknown
+    let rawPayload: unknown
 
-  try {
-    rawPayload = JSON.parse(body)
-  } catch {
-    return c.json(invalidJsonResponse, 400)
-  }
+    try {
+      rawPayload = JSON.parse(body)
+    } catch {
+      return c.json(invalidJsonResponse, 400)
+    }
 
-  const payloadResult = slackEventEnvelopeSchema.safeParse(rawPayload)
+    const payloadResult = slackEventEnvelopeSchema.safeParse(rawPayload)
 
-  if (!payloadResult.success) {
-    return c.json(invalidPayloadResponse, 400)
-  }
+    if (!payloadResult.success) {
+      return c.json(invalidPayloadResponse, 400)
+    }
 
-  const payload = payloadResult.data
+    const payload = payloadResult.data
 
-  if (payload.type === 'url_verification') {
-    return c.json({ challenge: payload.challenge }, 200)
-  }
+    if (payload.type === 'url_verification') {
+      return c.json({ challenge: payload.challenge }, 200)
+    }
 
-  if (payload.type !== 'event_callback') {
+    if (payload.type !== 'event_callback') {
+      return c.json(okResponse, 200)
+    }
+
+    c.executionCtx.waitUntil(
+      handleSlackEvent(payload.event, c.env).catch((error: unknown) => {
+        console.error('Slack event handling failed:', getErrorMessage(error))
+      }),
+    )
+
     return c.json(okResponse, 200)
-  }
+  })
+  .openapi(createChannelRoute, async (c) => {
+    if (!c.env.SLACK_BOT_TOKEN) {
+      return c.json({ ok: false, error: 'missing_bot_token' }, 502)
+    }
 
-  c.executionCtx.waitUntil(
-    handleSlackEvent(payload.event, c.env).catch((error: unknown) => {
-      console.error('Slack event handling failed:', getErrorMessage(error))
-    }),
-  )
+    const request = c.req.valid('json')
+    const channelName = buildHookfishChannelName(request.name)
 
-  return c.json(okResponse, 200)
-})
+    if (!channelName) {
+      return c.json({ ok: false, error: 'invalid_name' }, 400)
+    }
+
+    let result: FindOrCreateChannelResult
+
+    try {
+      result = await findOrCreateSlackChannel(
+        channelName,
+        c.env.SLACK_BOT_TOKEN,
+      )
+    } catch (error) {
+      return c.json({ ok: false, error: getErrorMessage(error) }, 502)
+    }
+
+    return c.json(
+      {
+        ok: true,
+        channel: {
+          id: result.channel.id,
+          name: result.channel.name,
+          displayName: `#${result.channel.name}`,
+          botIsMember: result.channel.is_member ?? true,
+          created: result.created,
+        },
+      },
+      200,
+    )
+  })
 
 async function handleSlackEvent(
   event: SlackAppMentionEvent,
@@ -228,6 +382,102 @@ async function getSlackUser(userId: string, botToken: string) {
   }
 
   return data.user
+}
+
+async function createSlackChannel(channelName: string, botToken: string) {
+  const response = await fetch(`${slackApiBaseUrl}/conversations.create`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${botToken}`,
+      'Content-Type': 'application/json; charset=utf-8',
+    },
+    body: JSON.stringify({
+      name: channelName,
+      is_private: false,
+    }),
+  })
+  const data = slackCreateChannelResponseSchema.parse(await response.json())
+
+  if (!data.ok || !data.channel) {
+    throw new Error(data.error || 'Failed to create Slack channel')
+  }
+
+  return data.channel
+}
+
+type FindOrCreateChannelResult = {
+  channel: SlackChannel | ListedSlackChannel
+  created: boolean
+}
+
+async function findOrCreateSlackChannel(
+  channelName: string,
+  botToken: string,
+): Promise<FindOrCreateChannelResult> {
+  const existingChannel = await findSlackChannel(channelName, botToken)
+
+  if (existingChannel) {
+    return { channel: existingChannel, created: false }
+  }
+
+  try {
+    const channel = await createSlackChannel(channelName, botToken)
+    return { channel, created: true }
+  } catch (error) {
+    if (getErrorMessage(error) !== 'name_taken') {
+      throw error
+    }
+
+    const channel = await findSlackChannel(channelName, botToken)
+
+    if (!channel) {
+      throw error
+    }
+
+    return { channel, created: false }
+  }
+}
+
+async function findSlackChannel(channelName: string, botToken: string) {
+  let cursor = ''
+
+  do {
+    const searchParams = new URLSearchParams({
+      exclude_archived: 'true',
+      limit: '200',
+      types: 'public_channel',
+    })
+
+    if (cursor) {
+      searchParams.set('cursor', cursor)
+    }
+
+    const response = await fetch(
+      `${slackApiBaseUrl}/conversations.list?${searchParams.toString()}`,
+      {
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+        },
+      },
+    )
+    const data = slackListChannelsResponseSchema.parse(await response.json())
+
+    if (!data.ok || !data.channels) {
+      throw new Error(data.error || 'Failed to list Slack channels')
+    }
+
+    const channel = data.channels.find(
+      (candidate) => candidate.name === channelName && !candidate.is_archived,
+    )
+
+    if (channel) {
+      return channel
+    }
+
+    cursor = data.response_metadata?.next_cursor || ''
+  } while (cursor)
+
+  return undefined
 }
 
 async function postSlackMessage(
@@ -309,6 +559,26 @@ function timingSafeEqual(left: string, right: string) {
   }
 
   return diff === 0
+}
+
+function buildHookfishChannelName(name?: string) {
+  if (!name) {
+    return 'hookfish'
+  }
+
+  const normalized = name
+    .trim()
+    .toLowerCase()
+    .replace(/^#/, '')
+    .replace(/^hookfish[-_]?/, '')
+    .replaceAll(/[^a-z0-9_-]+/g, '-')
+    .replaceAll(/^-+|-+$/g, '')
+
+  if (!normalized) {
+    return ''
+  }
+
+  return `hookfish-${normalized}`.slice(0, 80).replaceAll(/[-_]+$/g, '')
 }
 
 function getErrorMessage(error: unknown) {

@@ -2,18 +2,19 @@ _metadata:
   major_version: 2
   minor_version: 1
 display_information:
-  name: Mention Reporter
+  name: Hookfish
   description: Reports who sent an app mention and echoes the message details.
   background_color: "#1D1C1D"
 features:
   bot_user:
-    display_name: Mention Reporter
+    display_name: Hookfish
     always_online: false
 oauth_config:
   scopes:
     bot:
       - app_mentions:read
       - channels:manage
+      - channels:read
       - chat:write
       - users:read
       - users:read.email
